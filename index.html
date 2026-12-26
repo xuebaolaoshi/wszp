@@ -609,7 +609,7 @@ function loadRoomCache() {
     const a = JSON.parse(localStorage.getItem(roomCacheKey()) || "[]");
     if (Array.isArray(a)) {
       entryMap = {};
-      a.forEach(e => { if (e && e.id && !(e.hello && (e.role === "member" || e.role === "captain"))) entryMap[e.id] = e; });
+      a.forEach(e => { if (e && e.id && !(e.hello && e.role === "member")) entryMap[e.id] = e; });
       entries = Object.values(entryMap);
     }
   } catch (e) {}
@@ -746,6 +746,8 @@ function onRoomMessage(topic, payload) {
       } else if (e && e.type === "hello") {
         if (e.role === "slot") {
           entryMap[id] = { id: id, name: e.name || "队员", hello: true, role: "slot", t: e.t || Date.now() };
+        } else if (e.role === "captain") {
+          entryMap[id] = { id: id, name: e.name || "队长", hello: true, role: "captain", t: e.t || Date.now() };
         } else if (e.role === "member") {
           assignMember(id, e.name || "队员");
           return;
@@ -824,7 +826,7 @@ function startPing() {
       if (publishStoredSlot(i)) { any = true; }
       else if (slotAssigned[i]) { publishSlotHello(i); any = true; }
     }
-    if (!any) publishPresence();
+    publishPresence();
   }, 5000);
 }
 function postAction(obj) {
@@ -844,21 +846,23 @@ function completeOf(list) {
   return list.filter(e => e && e.core && e.minor && Array.isArray(e.strategies) && e.strategies.length === 3);
 }
 function joinedNames() {
-  return entries.map(e => esc(e.name) + (e.hello ? "（等待抽签）" : ""));
+  return entries.map(e => esc(e.name) + (e.hello ? (e.role === "captain" ? "（队长）" : "（等待抽签）") : ""));
 }
 function renderRoomList() {
   const el = $("#roomList"), cnt = $("#roomCount");
   if (!el) return;
   const comp = completeOf(entries);
-  if (cnt) cnt.textContent = `已加入：${entries.length} 人 · 已抽完一套：${comp.length} 人`;
+  const mem = entries.filter(e => !(e.hello && e.role === "captain"));
+  if (cnt) cnt.textContent = `队员已加入：${mem.length} 人 · 已抽完一套：${comp.length} 人`;
   if (!entries.length) {
-    el.innerHTML = `<div class="roomrow mm">还没有人进入这个房间。等队长进入 / 摇完一套后会出现在这里。</div>`;
+    el.innerHTML = `<div class="roomrow mm">等待队员用 ② 输入房间码加入，或队长先给 1~4 号摇一套。</div>`;
     return;
   }
   el.innerHTML = entries.map(e => {
     const mine = (e.id === myId) ? "（我）" : "";
     if (!e.core || !e.minor || !Array.isArray(e.strategies)) {
-      return `<div class="roomrow"><b>${esc(e.name)}${mine}</b>　<span class="mm">${e.role === "member" ? "已进入房间（队员，只看结果）" : "已进入房间，等待抽签…"}</span></div>`;
+      const tx = e.role === "captain" ? "（队长，我）已进入房间" : (e.role === "slot" ? "（队员，等待抽签…）" : "已进入房间");
+      return `<div class="roomrow"><b>${esc(e.name)}${mine}</b>　<span class="mm">${tx}</span></div>`;
     }
     const c = e.strategies.map(x => `${esc(x.ini)}【${esc(x.title)}】`).join("、");
     return `<div class="roomrow"><b>${esc(e.name)}${mine}</b>　` +
@@ -901,7 +905,6 @@ function publishSlotHello(i) {
 }
 function publishPresence() {
   if (!mq || !mq.connected || screenMode || !joined) return;
-  if (state.resC !== null && state.resM !== null && state.resS.length === 3) return;
   const payload = { type: "hello", role: "captain", id: myId, name: myName, t: Date.now() };
   try { mq.publish(topicBase() + encodeURIComponent(myId), JSON.stringify(payload), { qos: 1 }); } catch (e) {}
 }
