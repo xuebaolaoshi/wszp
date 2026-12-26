@@ -287,6 +287,7 @@ let memName = (room ? (localStorage.getItem("wsp_member_name_" + room) || "") : 
 let myMemberId = myId + "m";
 let memSlots = [{ name: "队员1" }, { name: "队员2" }, { name: "队员3" }, { name: "队员4" }];
 let curSlot = 0, slotStates = [{}, {}, {}, {}];
+let roomDestroyed = false, lastCaptainSeen = 0, slotMap = {}, slotAssigned = [false, false, false, false];
 let joined = false, es = null, entries = [], lastPubKey = "", pingTimer = null;
 
 /* ---------- 转盘 ---------- */
@@ -607,8 +608,9 @@ function loadRoomCache() {
   try {
     const a = JSON.parse(localStorage.getItem(roomCacheKey()) || "[]");
     if (Array.isArray(a)) {
-      entries = a; entryMap = {};
-      a.forEach(e => { if (e && e.id) entryMap[e.id] = e; });
+      entryMap = {};
+      a.forEach(e => { if (e && e.id && !(e.hello && (e.role === "member" || e.role === "captain"))) entryMap[e.id] = e; });
+      entries = Object.values(entryMap);
     }
   } catch (e) {}
 }
@@ -617,6 +619,7 @@ function cacheRoom() {
 }
 function publish() {
   if (!joined || screenMode || room === "") return;
+  slotAssigned[curSlot] = true;
   if (!mySetTime) mySetTime = Date.now();
   const payload = {
     type: "set", id: slotId(curSlot), name: memSlots[curSlot].name,
@@ -631,6 +634,7 @@ function publish() {
 function publishStoredSlot(i) {
   const st = slotStates[i];
   if (!st || st.resC === undefined || st.resC === null || st.resM === undefined || st.resM === null || !st.resS || st.resS.length !== 3) return false;
+  slotAssigned[i] = true;
   if (!st.mySetTime) st.mySetTime = Date.now();
   const payload = { type: "set", id: slotId(i), name: memSlots[i].name,
     core: { n: CORE[st.resC][0], t: CORE[st.resC][1] },
@@ -672,7 +676,56 @@ function syncPublish() {
     withdraw();
   }
 }
+function loadCachedSlots() {
+  for (let i = 0; i < 4; i++) {
+    try {
+      const c = JSON.parse(localStorage.getItem(slotCacheKey(i)) || "null");
+      if (!c || !c.core || !c.minor || !Array.isArray(c.strategies) || c.strategies.length !== 3) continue;
+      const ci = CORE.findIndex(x => x[0] === c.core.n);
+      const mi = MINOR.findIndex(x => x[0] === c.minor.n);
+      const sis = c.strategies.map(x => STRATEGIES.findIndex(y => y[0] === x.ini && y[1] === x.title));
+      if (ci >= 0 && mi >= 0 && sis.every(k => k >= 0)) {
+        slotStates[i] = { usedS: [], usedC: [ci], usedM: [mi], checked: CORE.map(() => true),
+          resS: sis, resC: ci, resM: mi, lastPubKey: "", mySetTime: Date.now() };
+        slotAssigned[i] = true;
+      }
+    } catch (e) {}
+  }
+}
+function assignMember(mid, name) {
+  if (!joined || screenMode) return;
+  let idx = slotMap[mid];
+  if (idx === undefined) {
+    const used = new Set(Object.values(slotMap));
+    idx = -1;
+    for (let i = 0; i < 4; i++) { if (!used.has(i)) { idx = i; break; } }
+    if (idx < 0) return;
+    slotMap[mid] = idx;
+    try { localStorage.setItem("wsp_slotmap_" + room, JSON.stringify(slotMap)); } catch (e) {}
+  }
+  if (idx < 0 || idx > 3) return;
+  slotAssigned[idx] = true;
+  const v = String(name || "队员").slice(0, 16);
+  if (memSlots[idx].name !== v) {
+    memSlots[idx].name = v;
+    saveMembers(); renderMemBar();
+    if (idx === curSlot) status("抽签对象已更新为：" + v);
+  }
+  saveSlotState();
+  publishSlotHello(idx);
+  publishStoredSlot(idx);
+}
+function destroyScreen(msg) {
+  roomDestroyed = true;
+  entryMap = {}; entries = [];
+  try { localStorage.removeItem(roomCacheKey()); } catch (e) {}
+  const grid = $("#screenGrid"), hint = $("#sHint");
+  if (grid) grid.innerHTML = "";
+  if (hint) { hint.style.display = "block"; hint.textContent = msg; }
+  const c = $("#sCount"); if (c) c.textContent = "0";
+}
 function onRoomMessage(topic, payload) {
+  if (roomDestroyed) return;
   const pre = topicBase();
   if (topic.indexOf(pre) !== 0) return;
   const id = topic.slice(pre.length);
@@ -682,10 +735,21 @@ function onRoomMessage(topic, payload) {
   } else {
     try {
       const e = JSON.parse(payload.toString());
+      if (e && e.type === "destroy") {
+        if (!screenMode) { setTimeout(() => { location.href = location.pathname; }, 300); return; }
+        destroyScreen("房间已销毁（队长已退出）");
+        return;
+      }
+      if (!(e && e.type === "hello" && e.role === "member")) lastCaptainSeen = Date.now();
       if (e && e.type === "withdraw") {
         delete entryMap[e.id || id];
       } else if (e && e.type === "hello") {
-        entryMap[id] = { id: id, name: e.name || "队长", hello: true, role: e.role || "captain", t: e.t || Date.now() };
+        if (e.role === "slot") {
+          entryMap[id] = { id: id, name: e.name || "队员", hello: true, role: "slot", t: e.t || Date.now() };
+        } else if (e.role === "member") {
+          assignMember(id, e.name || "队员");
+          return;
+        }
       } else if (e && e.core && e.minor && Array.isArray(e.strategies)) {
         e.id = id; if (typeof e.t !== "number") e.t = Date.now(); entryMap[id] = e;
       } else { return; }
@@ -724,16 +788,36 @@ function connect() {
   mq.on("error", () => { if (!screenMode) status("连接异常，重试中…"); });
   mq.on("message", onRoomMessage);
 }
+function destroyRoom() {
+  if (screenMode || !joined) return;
+  if (!confirm("确定退出并销毁房间吗？\n队员 / 大屏会立刻看不到这个房间的结果。")) return;
+  try { if (mq && mq.connected) mq.publish(slotTopic(0), JSON.stringify({ type: "destroy", by: myName, t: Date.now() }), { qos: 1 }); } catch (e) {}
+  try {
+    const pre = "wsp_set_" + room + "_";
+    Object.keys(localStorage).forEach(k => {
+      if (k.indexOf(pre) === 0 || k === "wsp_members_" + room || k === "wsp_room_" + room || k === "wsp_name_" + room || k === "wsp_slotmap_" + room) localStorage.removeItem(k);
+    });
+  } catch (e) {}
+  status("房间已销毁");
+  setTimeout(() => { try { if (mq) mq.end(true); } catch (e) {} location.href = location.pathname; }, 400);
+}
 function startPing() {
   if (pingTimer) return;
   // 公共通道没有保留消息：队长页每 5 秒重发一次各位成员的结果，后进的大屏/队员页几秒内也能看到
   pingTimer = setInterval(() => {
     if (!mq || !mq.connected) return;
-    if (screenMode) { publishMemberHello(); return; }
+    if (screenMode) {
+      if (!roomDestroyed && lastCaptainSeen && Date.now() - lastCaptainSeen > 30000) destroyScreen("队长已离开，房间已销毁");
+      publishMemberHello();
+      return;
+    }
     if (!joined) return;
     saveSlotState();
     let any = false;
-    for (let i = 0; i < 4; i++) { if (publishStoredSlot(i)) any = true; }
+    for (let i = 0; i < 4; i++) {
+      if (publishStoredSlot(i)) { any = true; }
+      else if (slotAssigned[i]) { publishSlotHello(i); any = true; }
+    }
     if (!any) publishPresence();
   }, 5000);
 }
@@ -754,7 +838,7 @@ function completeOf(list) {
   return list.filter(e => e && e.core && e.minor && Array.isArray(e.strategies) && e.strategies.length === 3);
 }
 function joinedNames() {
-  return entries.map(e => esc(e.name) + (e.hello ? (e.role === "member" ? "（队员）" : "（队长）") : ""));
+  return entries.map(e => esc(e.name) + (e.hello ? "（等待抽签）" : ""));
 }
 function renderRoomList() {
   const el = $("#roomList"), cnt = $("#roomCount");
@@ -805,6 +889,10 @@ function renderScreen() {
 }
 
 /* ---------- 加入 / 大屏 ---------- */
+function publishSlotHello(i) {
+  if (!mq || !mq.connected || screenMode || !joined) return;
+  try { mq.publish(slotTopic(i), JSON.stringify({ type: "hello", role: "slot", id: slotId(i), name: memSlots[i].name, t: Date.now() }), { qos: 1 }); } catch (e) {}
+}
 function publishPresence() {
   if (!mq || !mq.connected || screenMode || !joined) return;
   if (state.resC !== null && state.resM !== null && state.resS.length === 3) return;
@@ -858,6 +946,7 @@ function screenMode_enter() {
   document.title = `房间 ${room} · 大屏 · 卫戍协议随机转盘`;
   joined = false;
   memName = localStorage.getItem("wsp_member_name_" + room) || "";
+  roomDestroyed = false; lastCaptainSeen = 0;
   loadRoomCache(); renderRoom();
   connect(); startPing();
   setTimeout(() => {
@@ -869,6 +958,7 @@ function screenMode_enter() {
 }
 function join(r, name) {
   room = r; myName = name; joined = true;
+  roomDestroyed = false; lastCaptainSeen = 0;
   localStorage.setItem("wsp_name_" + room, name);
   try { history.replaceState(null, "", location.pathname + "?room=" + encodeURIComponent(room)); } catch (e) {}
   hideModal();
@@ -876,13 +966,20 @@ function join(r, name) {
   bar.hidden = false;
   bar.innerHTML = `房间 <b>${esc(room)}</b> · 队长 <b>${esc(myName)}</b>　` +
     `<a href="?room=${encodeURIComponent(room)}&screen=1" target="_blank" rel="noopener">打开大屏 ↗</a>` +
-    `　<a href="?room=${encodeURIComponent(room)}" onclick="return false;" id="copyLink" style="cursor:pointer">复制邀请链接</a>`;
+    `　<a href="?room=${encodeURIComponent(room)}" onclick="return false;" id="copyLink" style="cursor:pointer">复制邀请链接</a>` +
+    `　<a href="#" id="btnExit" style="cursor:pointer;color:#ff9a86">退出并销毁房间</a>`;
   const cp = $("#copyLink");
   if (cp) cp.onclick = () => {
     const u = location.origin + location.pathname + "?room=" + encodeURIComponent(room);
     try { navigator.clipboard.writeText(u); status("已复制链接"); } catch (e) { prompt("复制链接", u); }
   };
-  loadMembers(); renderMemBar();
+  const ex = $("#btnExit");
+  if (ex) ex.onclick = (e) => { e.preventDefault(); destroyRoom(); };
+  loadMembers();
+  try { slotMap = JSON.parse(localStorage.getItem("wsp_slotmap_" + room) || "{}") || {}; } catch (e) { slotMap = {}; }
+  slotAssigned = [false, false, false, false];
+  Object.values(slotMap).forEach(v => { if (v >= 0 && v < 4) slotAssigned[v] = true; });
+  loadCachedSlots(); loadSlotState(); renderMemBar();
   loadRoomCache(); renderRoomList();
   connect(); startPing();
   republishOwnCache(); publishPresence();
