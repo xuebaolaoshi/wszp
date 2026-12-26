@@ -788,6 +788,13 @@ function connect() {
   mq.on("error", () => { if (!screenMode) status("连接异常，重试中…"); });
   mq.on("message", onRoomMessage);
 }
+function exitRoom() {
+  if (screenMode || !joined) return;
+  if (!confirm("退出房间？（房间结果会保留，可用相同的 4 位数字重新创建 / 进入）")) return;
+  status("已退出房间");
+  try { if (mq) mq.end(true); } catch (e) {}
+  setTimeout(() => { location.href = location.pathname; }, 200);
+}
 function destroyRoom() {
   if (screenMode || !joined) return;
   if (!confirm("确定退出并销毁房间吗？\n队员 / 大屏会立刻看不到这个房间的结果。")) return;
@@ -807,7 +814,6 @@ function startPing() {
   pingTimer = setInterval(() => {
     if (!mq || !mq.connected) return;
     if (screenMode) {
-      if (!roomDestroyed && lastCaptainSeen && Date.now() - lastCaptainSeen > 30000) destroyScreen("队长已离开，房间已销毁");
       publishMemberHello();
       return;
     }
@@ -967,12 +973,15 @@ function join(r, name) {
   bar.innerHTML = `房间 <b>${esc(room)}</b> · 队长 <b>${esc(myName)}</b>　` +
     `<a href="?room=${encodeURIComponent(room)}&screen=1" target="_blank" rel="noopener">打开大屏 ↗</a>` +
     `　<a href="?room=${encodeURIComponent(room)}" onclick="return false;" id="copyLink" style="cursor:pointer">复制邀请链接</a>` +
+    `　<a href="#" id="btnLeave" style="cursor:pointer;color:#bfe6ff">退出房间</a>` +
     `　<a href="#" id="btnExit" style="cursor:pointer;color:#ff9a86">退出并销毁房间</a>`;
   const cp = $("#copyLink");
   if (cp) cp.onclick = () => {
     const u = location.origin + location.pathname + "?room=" + encodeURIComponent(room);
     try { navigator.clipboard.writeText(u); status("已复制链接"); } catch (e) { prompt("复制链接", u); }
   };
+  const lv = $("#btnLeave");
+  if (lv) lv.onclick = (e) => { e.preventDefault(); exitRoom(); };
   const ex = $("#btnExit");
   if (ex) ex.onclick = (e) => { e.preventDefault(); destroyRoom(); };
   loadMembers();
